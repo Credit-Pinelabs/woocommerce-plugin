@@ -207,7 +207,7 @@ function pinepg_init_gateway_class() {
                         $order->add_order_note($order_note);
 
                         // Optional: Mark the order as refunded
-                        $order->update_status('refunded');
+                        // $order->update_status('refunded');
 
 
                         return 'Refund success: ' . $order_note;
