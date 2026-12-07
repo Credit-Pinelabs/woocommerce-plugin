@@ -20,6 +20,18 @@ function pinepg_add_gateway_class( $gateways ) {
     return $gateways;
 }
 
+add_filter( 'woocommerce_billing_fields', 'pinepg_require_fss_billing_phone' );
+function pinepg_require_fss_billing_phone( $fields ) {
+    $settings = get_option( 'woocommerce_pinepg_settings', array() );
+    $provider = $settings['checkout_provider'] ?? ( ( $settings['use_fss_checkout'] ?? 'no' ) === 'yes' ? 'fss' : 'ipg' );
+
+    if ( 'fss' === $provider && isset( $fields['billing_phone'] ) ) {
+        $fields['billing_phone']['required'] = true;
+    }
+
+    return $fields;
+}
+
 add_action( 'plugins_loaded', 'pinepg_init_gateway_class' );
 
 // Register with WooCommerce Blocks checkout
@@ -38,7 +50,7 @@ function pinepg_register_blocks() {
 }
 
 function pinepg_init_gateway_class() {
-
+    require_once __DIR__ . '/includes/class-wc-credit-po-api.php';
 
     load_plugin_textdomain('wc-edgepg', false, dirname( plugin_basename( __FILE__ ) ) . '/languages');
     class WC_PinePg extends WC_Payment_Gateway {
@@ -109,11 +121,24 @@ function pinepg_init_gateway_class() {
 
                         // Callback for payment verification
                         add_action( 'woocommerce_api_wc_pinepg', array( $this, 'handle_pinepg_callback' ) );
+                        add_action( 'woocommerce_api_wc_pinepg_credit_po', array( $this, 'handle_credit_po_callback' ) );
                         add_action( 'woocommerce_api_wc_pinepg_webhook', array( $this, 'handle_pinepg_webhook' ) );
                     }
 
         public function init_form_fields() {
+    $stored_settings = get_option( 'woocommerce_pinepg_settings', array() );
+    $provider_default = ( $stored_settings['use_fss_checkout'] ?? 'no' ) === 'yes' ? 'fss' : 'ipg';
+
     $this->form_fields = array(
+        'checkout_provider' => array(
+            'title'       => 'Checkout Provider',
+            'type'        => 'select',
+            'options'     => array(
+                'ipg' => 'IPG',
+                'fss' => 'Credit+ PO',
+            ),
+            'default'     => $provider_default,
+        ),
         'enabled' => array(
             'title'       => 'Enable/Disable',
             'label'       => 'Enable PinePG Payment',
@@ -148,6 +173,16 @@ function pinepg_init_gateway_class() {
             'default'     => '',
             'description' => 'Enter your PinePG Client Secret',
         ),
+        'fss_token_username' => array(
+            'title'       => 'Token Username',
+            'type'        => 'text',
+            'default'     => '',
+        ),
+        'fss_api_key' => array(
+            'title'       => 'API Key',
+            'type'        => 'password',
+            'default'     => '',
+        ),
         'enable_down_payment' => array(
             'title'       => 'Enable Down Payment',
             'label'       => 'Enable part payment on checkout',
@@ -155,8 +190,40 @@ function pinepg_init_gateway_class() {
             'default'     => 'no',
             'description' => 'Check this to enable part payment option via Pine Labs.',
         ),
+        'fss_transaction_username' => array(
+            'title'       => 'Transaction X-username',
+            'type'        => 'text',
+            'default'     => '',
+        ),
     );
 }
+
+        public function admin_options() {
+            parent::admin_options();
+
+            if ( function_exists( 'wc_enqueue_js' ) ) {
+                wc_enqueue_js( <<<'JS'
+jQuery(function($) {
+    var ipgFields = ['merchant_id', 'client_id', 'client_secret', 'enable_down_payment'];
+    var fssFields = ['fss_token_username', 'fss_api_key', 'fss_transaction_username'];
+
+    function updateProviderFields() {
+        var isFss = $('#woocommerce_pinepg_checkout_provider').val() === 'fss';
+        $.each(ipgFields, function(_, field) {
+            $('#woocommerce_pinepg_' + field).closest('tr').toggle(!isFss);
+        });
+        $.each(fssFields, function(_, field) {
+            $('#woocommerce_pinepg_' + field).closest('tr').toggle(isFss);
+        });
+    }
+
+    $('#woocommerce_pinepg_checkout_provider').on('change', updateProviderFields);
+    updateProviderFields();
+});
+JS
+                );
+            }
+        }
 
 
 
@@ -273,6 +340,36 @@ function pinepg_init_gateway_class() {
 
         public function process_payment( $order_id ) {
             $order = wc_get_order( $order_id );
+
+            if ( $this->get_option( 'checkout_provider' ) === 'fss' ) {
+                $api = new WC_Credit_Po_API(
+                    $this->environment,
+                    $this->get_option( 'fss_token_username' ),
+                    $this->get_option( 'fss_api_key' ),
+                    $this->get_option( 'fss_transaction_username' )
+                );
+
+                if ( false !== strpos( $api->get_base_url(), '.invalid' ) ) {
+                    wc_add_notice( 'Credit+ PO checkout is not fully configured for this environment.', 'error' );
+                    return array( 'result' => 'failure', 'redirect' => '' );
+                }
+
+                $transaction = $api->create_transaction( $order, $this->get_credit_po_return_url( $order ) );
+                if ( is_wp_error( $transaction ) ) {
+                    wc_add_notice( 'Credit+ PO checkout failed: ' . $transaction->get_error_message(), 'error' );
+                    return array( 'result' => 'failure', 'redirect' => '' );
+                }
+
+                $order->update_meta_data( '_fss_transaction_utr', sanitize_text_field( $transaction['transactionUtr'] ?? '' ) );
+                $order->update_meta_data( '_pinepg_payment_provider', 'fss' );
+                $order->save();
+
+                return array(
+                    'result'   => 'success',
+                    'redirect' => esc_url_raw( $transaction['redirectUri'] ),
+                );
+            }
+
             $response = $this->send_pinepg_payment_request( $order );
 
 
@@ -316,26 +413,36 @@ function pinepg_init_gateway_class() {
 
 
         public function getCallbackUrl() {
-            // Check if running on localhost
+            // Local WordPress uses the query-string WooCommerce API route.
             if (strpos($_SERVER['HTTP_HOST'], 'localhost') !== false) {
-                // Determine the port if not standard 80
-                $port = $_SERVER['SERVER_PORT'] ?? '80';
-                $base = $port == '80' ? 'http://localhost' : 'http://localhost:' . $port;
-                return $base . '/wc-api/WC_PinePg';
+                return add_query_arg( 'wc-api', 'WC_PinePg', home_url( '/' ) );
             }
-        
-            // Production or staging environment
+
+            // Production or UAT environment.
             $protocol = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://';
             $domain = $protocol . $_SERVER['HTTP_HOST'];
-            
+
             return $domain . '/wc-api/WC_PinePg';
         }
 
 
+        public function get_credit_po_return_url( $order ) {
+            $order_id = $order->get_id();
+            $order_key = $order->get_order_key();
 
-       
+            if ( strpos( $_SERVER['HTTP_HOST'] ?? '', 'localhost' ) !== false ) {
+                return add_query_arg(
+                    array( 'wc-api' => 'WC_PinePg_credit_po', 'order_id' => $order_id, 'key' => $order_key ),
+                    home_url( '/' )
+                );
+            }
 
-
+            $protocol = ( ! empty( $_SERVER['HTTPS'] ) && $_SERVER['HTTPS'] !== 'off' ) ? 'https://' : 'http://';
+            return add_query_arg(
+                array( 'order_id' => $order_id, 'key' => $order_key ),
+                $protocol . $_SERVER['HTTP_HOST'] . '/wc-api/WC_PinePg_credit_po'
+            );
+        }
 
         public function send_pinepg_payment_request($order)
 {
@@ -601,7 +708,7 @@ if (empty($onlyNumbers)) {
     }
 
     return json_decode(wp_remote_retrieve_body($response), true);
-}
+        }
 
 
         public function handle_pinepg_callback() {
@@ -711,6 +818,93 @@ if (empty($onlyNumbers)) {
         exit;
     }
 }
+        
+
+
+        public function handle_credit_po_callback() {
+            $order_id = absint( $_GET['order_id'] ?? 0 );
+            $order_key = sanitize_text_field( wp_unslash( $_GET['key'] ?? '' ) );
+            foreach ( array( '?', '&' ) as $separator ) {
+                $suffix_position = strpos( $order_key, $separator );
+                if ( false !== $suffix_position ) {
+                    $order_key = substr( $order_key, 0, $suffix_position );
+                    break;
+                }
+            }
+
+            if ( ! $order_id || '' === $order_key ) {
+                wp_redirect( wc_get_cart_url() );
+                exit;
+            }
+
+            $order = wc_get_order( $order_id );
+            if ( ! $order || ! hash_equals( $order->get_order_key(), $order_key ) ) {
+                wc_add_notice( __( 'Order not found.', 'pinelabs-pinepg-gateway' ), 'error' );
+                wp_redirect( wc_get_cart_url() );
+                exit;
+            }
+
+            $transaction_utr = $order->get_meta( '_fss_transaction_utr' );
+            if ( '' === $transaction_utr ) {
+                wc_add_notice( __( 'Credit+ PO transaction not found.', 'pinelabs-pinepg-gateway' ), 'error' );
+                wp_redirect( wc_get_cart_url() );
+                exit;
+            }
+
+            $api = new WC_Credit_Po_API(
+                $this->environment,
+                $this->get_option( 'fss_token_username' ),
+                $this->get_option( 'fss_api_key' ),
+                $this->get_option( 'fss_transaction_username' )
+            );
+
+            $data = $api->get_transaction( $transaction_utr );
+            if ( is_wp_error( $data ) ) {
+                wc_add_notice( 'Credit+ PO payment status check failed: ' . $data->get_error_message(), 'error' );
+                wp_redirect( wc_get_cart_url() );
+                exit;
+            }
+
+            $response_status = strtoupper( trim( $data['responseStatus'] ?? '' ) );
+            $this->log_api_data( 'credit_po_callback_status', array(
+                'woocommerce_order_id' => $order_id,
+                'transaction_utr' => $transaction_utr,
+                'response_status' => $response_status,
+                'gateway_status' => $data['gatewayDetails']['status'] ?? '',
+            ) );
+
+            if ( in_array( $response_status, array( 'AUTHORIZED', 'CAPTURED', 'PROCESSED', 'SUCCESS' ), true ) ) {
+                if ( ! $order->is_paid() ) {
+                    $order->payment_complete( $transaction_utr );
+                    $order->add_order_note( 'Payment success via Credit+ PO. Transaction UTR: ' . $transaction_utr . '. Status: ' . $response_status );
+                    $order->save();
+                }
+                wp_redirect( $order->get_checkout_order_received_url() );
+                exit;
+            }
+
+            $failed_statuses = array(
+                'CANCELLED',
+                'FAILED',
+                'DECLINED',
+                'AUTHORIZATION_DECLINED',
+                'AUTHORIZATION_FAILED',
+                'VOIDED',
+                'TRANSACTION_EXPIRED',
+                'REJECTED',
+                'ABORTED',
+                'REFUSED'
+            );
+            if ( in_array( $response_status, $failed_statuses, true ) ) {
+                $order->update_status( 'failed', 'Payment failed via Credit+ PO. Transaction UTR: ' . $transaction_utr . '. Status: ' . $response_status );
+                wc_add_notice( __( 'Payment failed. Please try again.', 'pinelabs-pinepg-gateway' ), 'error' );
+                wp_redirect( wc_get_cart_url() );
+                exit;
+            }
+
+            wp_redirect( $order->get_checkout_order_received_url() );
+            exit;
+        }
         
 
 
