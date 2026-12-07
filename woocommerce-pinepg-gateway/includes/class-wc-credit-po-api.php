@@ -34,10 +34,21 @@ class WC_Credit_Po_API {
         ) );
 
         if ( is_wp_error( $response ) ) {
+            $this->log_api_data( 'credit_po_token_error', array( 'url' => $base_url . '/v1/apis/tokens', 'error' => $response->get_error_message() ) );
             return new WP_Error( 'credit_po_token_request_failed', $response->get_error_message() );
         }
 
-        $data = json_decode( wp_remote_retrieve_body( $response ), true );
+        $response_code = wp_remote_retrieve_response_code( $response );
+        $response_body = wp_remote_retrieve_body( $response );
+        $data = json_decode( $response_body, true );
+        $this->log_api_data( 'credit_po_token_response', array(
+            'url' => $base_url . '/v1/apis/tokens',
+            'http_status' => $response_code,
+            'response_status' => is_array( $data ) ? ( $data['responseStatus'] ?? null ) : null,
+            'response_message' => is_array( $data ) ? ( $data['responseMessage'] ?? null ) : null,
+            'data_status' => is_array( $data ) ? ( $data['data']['status'] ?? null ) : null,
+        ) );
+
         if ( ! is_array( $data ) || ( $data['responseStatus'] ?? '' ) !== 'SUCCESS' || empty( $data['token'] ) ) {
             return new WP_Error( 'credit_po_token_invalid', $data['responseMessage'] ?? 'Credit+ PO returned an invalid token response.' );
         }
@@ -119,6 +130,17 @@ class WC_Credit_Po_API {
             return $access_token;
         }
 
+        $this->log_api_data( 'credit_po_transaction_request', array(
+            'url' => $base_url . '/checkout/apis/v2/transactions',
+            'order_id' => $payload['orderId'],
+            'app_utr' => $payload['app']['appUtr'],
+            'amount' => $payload['amount'],
+            'currency' => $payload['currency'],
+            'mobile_number' => $payload['customerDetails']['mobileNumber'],
+            'country_code' => $payload['customerDetails']['billingAddress']['countryCode'],
+            'redirect_url' => $payload['app']['redirectUrl'],
+        ) );
+
         $response = wp_remote_post( $base_url . '/checkout/apis/v2/transactions', array(
             'timeout' => 20,
             'headers' => array(
@@ -135,6 +157,11 @@ class WC_Credit_Po_API {
 
         $response_code = wp_remote_retrieve_response_code( $response );
         $response_body = wp_remote_retrieve_body( $response );
+        $this->log_api_data( 'credit_po_transaction_response', array(
+            'http_status' => $response_code,
+            'body' => $response_body,
+        ) );
+
         $data = json_decode( $response_body, true );
         if ( ! is_array( $data ) || empty( $data['redirectUri'] ) ) {
             $message = is_array( $data )
@@ -183,7 +210,16 @@ class WC_Credit_Po_API {
             return new WP_Error( 'credit_po_status_request_failed', $response->get_error_message() );
         }
 
-        $data = json_decode( wp_remote_retrieve_body( $response ), true );
+        $response_code = wp_remote_retrieve_response_code( $response );
+        $response_body = wp_remote_retrieve_body( $response );
+        $data = json_decode( $response_body, true );
+        $this->log_api_data( 'credit_po_status_response', array(
+            'url' => $url,
+            'http_status' => $response_code,
+            'response_status' => is_array( $data ) ? ( $data['responseStatus'] ?? null ) : null,
+            'gateway_status' => is_array( $data ) ? ( $data['gatewayDetails']['status'] ?? null ) : null,
+        ) );
+
         return is_array( $data ) ? $data : new WP_Error( 'credit_po_status_invalid', 'Credit+ PO returned an invalid transaction response.' );
     }
 
@@ -209,7 +245,14 @@ class WC_Credit_Po_API {
             return new WP_Error( 'credit_po_merchant_lookup_failed', $response->get_error_message() );
         }
 
+        $merchant_response_code = wp_remote_retrieve_response_code( $response );
         $data = json_decode( wp_remote_retrieve_body( $response ), true );
+        $this->log_api_data( 'credit_po_merchant_response', array(
+            'http_status' => $merchant_response_code,
+            'response_status' => is_array( $data ) ? ( $data['responseStatus'] ?? null ) : null,
+            'bank_name' => is_array( $data ) ? ( $data['bankName'] ?? null ) : null,
+            'merchant_id' => is_array( $data ) ? ( $data['merchantId'] ?? null ) : null,
+        ) );
         if ( ! is_array( $data ) || ( $data['responseStatus'] ?? '' ) !== 'SUCCESS' ) {
             return new WP_Error( 'credit_po_merchant_lookup_invalid', $data['responseMessage'] ?? 'Credit+ PO merchant lookup failed.' );
         }
@@ -238,5 +281,20 @@ class WC_Credit_Po_API {
         }
 
         return $bank_hosts[$bank_name];
+    }
+
+    private function log_api_data( $type, $data ) {
+        $log_dir = defined( 'PINEPG_LOG_DIR' ) ? PINEPG_LOG_DIR : ( defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR . '/pinepg-logs/' : '' );
+        if ( '' === $log_dir ) {
+            return;
+        }
+
+        if ( ! file_exists( $log_dir ) ) {
+            wp_mkdir_p( $log_dir );
+        }
+
+        $log_file = rtrim( $log_dir, '/\\' ) . '/pinepg-' . date( 'Y-m-d' ) . '.log';
+        $message = '[' . current_time( 'mysql' ) . '] ' . strtoupper( $type ) . ': ' . print_r( $data, true ) . "\n";
+        file_put_contents( $log_file, $message, FILE_APPEND | LOCK_EX );
     }
 }
