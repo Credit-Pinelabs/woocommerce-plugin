@@ -232,10 +232,47 @@ JS
         public function process_refund( $order_id, $amount = null, $reason = '' ) {
             $order = wc_get_order( $order_id );
             $woocommerce_order_id = $order_id;
+
+            if ( ! $order ) {
+                return new WP_Error( 'invalid_order', 'WooCommerce order not found.' );
+            }
+
+            $edge_order_id = $order->get_meta( 'edge_order_id' );
+            $credit_po_utr = $order->get_meta( '_fss_transaction_utr' );
+            $provider = $order->get_meta( '_pinepg_payment_provider' );
+            $is_credit_po_order = 'fss' === $provider
+                || ( 'ipg' !== $provider && ! empty( $credit_po_utr ) );
+
+            if ( $is_credit_po_order ) {
+                if ( empty( $credit_po_utr ) ) {
+                    return new WP_Error( 'credit_po_transaction_missing', 'Credit+ PO transaction UTR was not found for this order.' );
+                }
+
+                $api = new WC_Credit_Po_API(
+                    $this->environment,
+                    $this->get_option( 'fss_token_username' ),
+                    $this->get_option( 'fss_api_key' ),
+                    $this->get_option( 'fss_transaction_username' )
+                );
+                $refund_amount = null === $amount ? $order->get_remaining_refund_amount() : $amount;
+                $refund = $api->create_refund( $credit_po_utr, $order, $refund_amount, $reason );
+                if ( is_wp_error( $refund ) ) {
+                    return $refund;
+                }
+
+                $refund_status = strtoupper( $refund['responseStatus'] ?? '' );
+                $refund_id = sanitize_text_field( $refund['refundUtr'] ?? $refund['refundId'] ?? '' );
+                $order->add_order_note(
+                    'Credit+ PO refund response: ' . $refund_status
+                    . ( $refund_id ? '. Refund ID: ' . $refund_id : '' )
+                    . '. Transaction UTR: ' . $credit_po_utr
+                );
+                $order->save();
+
+                return true;
+            }
         
             // Retrieve the Edge order ID from the order metadata
-            $edge_order_id = $order->get_meta('edge_order_id');
-        
             if ( empty( $edge_order_id ) ) {
                 return new WP_Error( 'error', 'Edge order ID not found for this order.' );
             }
@@ -362,6 +399,7 @@ JS
 
                 $order->update_meta_data( '_fss_transaction_utr', sanitize_text_field( $transaction['transactionUtr'] ?? '' ) );
                 $order->update_meta_data( '_pinepg_payment_provider', 'fss' );
+                $order->delete_meta_data( 'edge_order_id' );
                 $order->save();
 
                 return array(
@@ -379,6 +417,8 @@ JS
 
                 // Save the Edge order ID in the WooCommerce order metadata
                 $order->update_meta_data('edge_order_id', $order_id_pg);
+                $order->update_meta_data( '_pinepg_payment_provider', 'ipg' );
+                $order->delete_meta_data( '_fss_transaction_utr' );
                 $order->save();
                 // Save the Edge order ID in the WooCommerce order metadata
 
@@ -403,7 +443,20 @@ JS
                     'redirect' => $response['redirect_url'],
                 );
             } else {
-                wc_add_notice( 'Payment error: ' . $response['message'], 'error' );
+                $error_message = $response['message']
+                    ?? $response['response_message']
+                    ?? $response['responseMessage']
+                    ?? $response['error_message']
+                    ?? 'The IPG checkout request failed.';
+                $error_details = $response['error_details'] ?? $response['errors'] ?? null;
+                if ( ! empty( $error_details ) ) {
+                    $error_message .= ' Details: ' . ( is_string( $error_details ) ? $error_details : wp_json_encode( $error_details ) );
+                }
+                $http_status = $response['_http_status'] ?? null;
+                if ( $http_status ) {
+                    $error_message = 'HTTP ' . absint( $http_status ) . ': ' . $error_message;
+                }
+                wc_add_notice( 'Payment error: ' . sanitize_text_field( $error_message ), 'error' );
                 return array(
                     'result'   => 'failure',
                     'redirect' => '',
@@ -707,7 +760,16 @@ if (empty($onlyNumbers)) {
         ];
     }
 
-    return json_decode(wp_remote_retrieve_body($response), true);
+    $response_data = json_decode(wp_remote_retrieve_body($response), true);
+    if ( is_array( $response_data ) ) {
+        $response_data['_http_status'] = wp_remote_retrieve_response_code( $response );
+        return $response_data;
+    }
+
+    return array(
+        '_http_status' => wp_remote_retrieve_response_code( $response ),
+        'response_message' => 'IPG returned an invalid response body.',
+    );
         }
 
 

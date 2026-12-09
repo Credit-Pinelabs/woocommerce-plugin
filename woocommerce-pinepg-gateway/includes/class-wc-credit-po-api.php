@@ -133,12 +133,9 @@ class WC_Credit_Po_API {
         $this->log_api_data( 'credit_po_transaction_request', array(
             'url' => $base_url . '/checkout/apis/v2/transactions',
             'order_id' => $payload['orderId'],
-            'app_utr' => $payload['app']['appUtr'],
             'amount' => $payload['amount'],
             'currency' => $payload['currency'],
-            'mobile_number' => $payload['customerDetails']['mobileNumber'],
             'country_code' => $payload['customerDetails']['billingAddress']['countryCode'],
-            'redirect_url' => $payload['app']['redirectUrl'],
         ) );
 
         $response = wp_remote_post( $base_url . '/checkout/apis/v2/transactions', array(
@@ -157,12 +154,15 @@ class WC_Credit_Po_API {
 
         $response_code = wp_remote_retrieve_response_code( $response );
         $response_body = wp_remote_retrieve_body( $response );
+        $data = json_decode( $response_body, true );
         $this->log_api_data( 'credit_po_transaction_response', array(
             'http_status' => $response_code,
-            'body' => $response_body,
+            'response_status' => is_array( $data ) ? ( $data['responseStatus'] ?? null ) : null,
+            'response_message' => is_array( $data ) ? ( $data['responseMessage'] ?? null ) : null,
+            'has_redirect_uri' => is_array( $data ) && ! empty( $data['redirectUri'] ),
+            'errors' => is_array( $data ) ? ( $data['errors'] ?? null ) : null,
         ) );
 
-        $data = json_decode( $response_body, true );
         if ( ! is_array( $data ) || empty( $data['redirectUri'] ) ) {
             $message = is_array( $data )
                 ? ( $data['responseMessage'] ?? $data['message'] ?? $data['error_description'] ?? $data['error'] ?? '' )
@@ -214,13 +214,71 @@ class WC_Credit_Po_API {
         $response_body = wp_remote_retrieve_body( $response );
         $data = json_decode( $response_body, true );
         $this->log_api_data( 'credit_po_status_response', array(
-            'url' => $url,
             'http_status' => $response_code,
             'response_status' => is_array( $data ) ? ( $data['responseStatus'] ?? null ) : null,
             'gateway_status' => is_array( $data ) ? ( $data['gatewayDetails']['status'] ?? null ) : null,
         ) );
 
         return is_array( $data ) ? $data : new WP_Error( 'credit_po_status_invalid', 'Credit+ PO returned an invalid transaction response.' );
+    }
+
+    public function create_refund( $transaction_utr, $order, $amount, $reason = '' ) {
+        $base_url = $this->resolve_production_base_url();
+        if ( is_wp_error( $base_url ) ) {
+            return $base_url;
+        }
+
+        $access_token = $this->get_access_token( $base_url );
+        if ( is_wp_error( $access_token ) ) {
+            return $access_token;
+        }
+
+        $refund_note = preg_replace( '~[^A-Za-z0-9 #_,/().&:-]~', '', (string) $reason );
+        $refund_note = trim( $refund_note );
+        if ( '' === $refund_note ) {
+            $refund_note = 'WooCommerce refund';
+        }
+
+        $payload = array(
+            'transactionUtr' => $transaction_utr,
+            'amount' => (string) (int) round( (float) $amount * 100 ),
+            'currency' => $order->get_currency(),
+            'notes' => array( 'name' => $refund_note ),
+            'description' => 'WooCommerce refund for order #' . $order->get_order_number(),
+            'app' => array(
+                'appUtr' => 'wcrefund' . $order->get_id() . wp_generate_password( 12, false, false ),
+            ),
+            'orderId' => (string) $order->get_order_number(),
+        );
+
+        $url = $base_url . '/checkout/apis/v2/transactions/refunds';
+
+        $response = wp_remote_post( $url, array(
+            'timeout' => 20,
+            'headers' => array(
+                'Authorization' => 'Bearer ' . $access_token,
+                'X-username' => $this->transaction_username,
+                'Content-Type' => 'application/json',
+            ),
+            'body' => wp_json_encode( $payload ),
+        ) );
+
+        if ( is_wp_error( $response ) ) {
+            return new WP_Error( 'credit_po_refund_request_failed', $response->get_error_message() );
+        }
+
+        $response_code = wp_remote_retrieve_response_code( $response );
+        $response_body = wp_remote_retrieve_body( $response );
+        $data = json_decode( $response_body, true );
+
+        if ( ! is_array( $data ) || ! in_array( strtoupper( $data['responseStatus'] ?? '' ), array( 'SUCCESS', 'REFUNDED', 'REFUNDED_PARTIALLY', 'REFUND_INITIATED' ), true ) ) {
+            $message = is_array( $data )
+                ? ( $data['responseMessage'] ?? $data['message'] ?? wp_json_encode( $data['errors'] ?? array() ) )
+                : 'Credit+ PO returned an invalid refund response.';
+            return new WP_Error( 'credit_po_refund_failed', 'HTTP ' . $response_code . ': ' . sanitize_text_field( $message ) );
+        }
+
+        return $data;
     }
 
     public function get_merchant_details() {
