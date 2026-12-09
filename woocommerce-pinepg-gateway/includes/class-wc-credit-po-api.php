@@ -90,7 +90,7 @@ class WC_Credit_Po_API {
             'amount' => (string) (int) round( (float) $order->get_total() * 100 ),
             'currency' => $order->get_currency(),
             'description' => 'WooCommerce order #' . $order->get_order_number(),
-            'transactionType' => 'AUTH',
+            'transactionType' => 'PURCHASE',
             'paymentMethod' => 'CARD',
             'orderId' => (string) $order->get_order_number(),
             'app' => array(

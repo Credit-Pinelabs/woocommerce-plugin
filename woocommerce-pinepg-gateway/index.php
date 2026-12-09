@@ -935,7 +935,7 @@ if (empty($onlyNumbers)) {
                 'gateway_status' => $data['gatewayDetails']['status'] ?? '',
             ) );
 
-            if ( in_array( $response_status, array( 'AUTHORIZED', 'CAPTURED', 'PROCESSED', 'SUCCESS' ), true ) ) {
+            if ( in_array( $response_status, array( 'CAPTURED', 'PROCESSED', 'SUCCESS' ), true ) ) {
                 if ( ! $order->is_paid() ) {
                     $order->payment_complete( $transaction_utr );
                     $order->add_order_note( 'Payment success via Credit+ PO. Transaction UTR: ' . $transaction_utr . '. Status: ' . $response_status );
