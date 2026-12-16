@@ -44,4 +44,9 @@ if wp core is-installed --path=/var/www/html --allow-root 2>/dev/null; then
     wp rewrite structure '/%postname%/' --path=/var/www/html --allow-root
 fi
 
+UPLOAD_DIR="/var/www/html/wp-content/uploads"
+mkdir -p "$UPLOAD_DIR"
+chown -R www-data:www-data "$UPLOAD_DIR"
+chmod -R u+rwX,g+rwX "$UPLOAD_DIR"
+
 wait $WP_PID
